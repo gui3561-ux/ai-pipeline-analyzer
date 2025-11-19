@@ -450,8 +450,8 @@ Azure DevOps → Pipelines → Library → + Variable group
 
 | Nome | Valor | Secret? |
 |------|-------|---------|
-| `GCP_PROJECT_ID` | `prj-qa-datalake-prd` | ❌ |
-| `GCP_AUTH_KEY` | `e118e77db58223c2f21e2cbdcfef7e92765e34e8cd9fe64c0112cba40034a1d5` | ✅ **SIM** |
+| `GCP_PROJECT_ID` | `projeto-gcp` | ❌ |
+| `GCP_AUTH_KEY` | `sua-chave` | ✅ **SIM** |
 | `GCP_LOCATION` | `us-central1` | ❌ |
 | `AZURE_PAT` | seu-pat | ✅ **SIM** |
 
@@ -1043,4 +1043,5 @@ python -m src.main
 
 🚀 **Versão 2.0** - Agora com suporte a Vertex AI!  
 📅 **Última atualização**: 18 de novembro de 2025
+
 
