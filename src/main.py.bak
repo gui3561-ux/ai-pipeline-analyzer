@@ -1,0 +1,470 @@
+import os
+from flask import Flask, request, jsonify
+from .tools.webhook_parser import is_failed_build, extract_webhook_data
+from .tools.workflow_manager import process_failed_build
+from .tools.logging_helper import log
+
+app = Flask(__name__)
+
+
+@app.route('/webhook', methods=['POST'])
+def handle_webhook():
+    """
+    Handles the incoming webhook from Azure DevOps.
+    """
+    if request.method == 'POST':
+        data = request.json
+        
+        # Verificar se é um build falhado
+        if is_failed_build(data):
+            try:
+                # Extrair dados do webhook
+                webhook_data = extract_webhook_data(data)
+                
+                # Processar build falhado usando workflow manager
+                control_file = os.path.abspath(os.path.join(os.path.dirname(__file__), 'id_control.txt'))
+                base_dir = os.path.dirname(__file__)
+                
+                process_failed_build(webhook_data, control_file, base_dir)
+            
+            except Exception as e:
+                log(f"\n❌ ERRO CRÍTICO no processamento: {e}", level="ERROR")
+                import traceback
+                traceback.print_exc()
+            
+            # Sempre retornar resposta ao Azure DevOps, mesmo com erros
+            return jsonify({'status': 'success', 'message': 'Webhook received and processed'}), 200
+        else:
+            return jsonify({'status': 'ignored', 'message': 'Event was not a failed build completion'}), 200
+            
+    return jsonify({'status': 'error', 'message': 'Unsupported method'}), 405
+
+if __name__ == '__main__':
+    app.run(debug=True, port=5000)
+            build_number = resource_data.get('buildNumber')
+            status = resource_data.get('status')
+            result = resource_data.get('result')
+            project_name = resource_data.get('project', {}).get('name')
+            
+            log(f"📋 Build ID: {build_id}")
+            log(f"📋 Build Number: {build_number}")
+            log(f"📋 Project: {project_name}")
+            repo_id = resource_data.get('repository', {}).get('id')
+            commit_id = resource_data.get('sourceVersion')
+            
+            # Extract branch name early for global scope accessibility
+            source_branch = resource_data.get('sourceBranch', '')
+            if source_branch and source_branch.startswith('refs/heads/'):
+                branch_name = source_branch.replace('refs/heads/', '', 1)
+            elif source_branch:
+                branch_name = source_branch
+            else:
+                branch_name = 'main'
+
+            # Gerar id controlador único: número sequencial + timestamp
+            # Buscar último id usado em arquivo de controle
+            control_file = os.path.abspath(os.path.join(os.path.dirname(__file__), 'id_control.txt'))
+            if os.path.exists(control_file):
+                with open(control_file, 'r', encoding='utf-8') as f:
+                    last_id = int(f.read().strip() or '0')
+            else:
+                last_id = 0
+            new_seq = last_id + 1
+            timestamp = int(time.time())
+            exec_id = f"{new_seq}_{timestamp}"
+            with open(control_file, 'w', encoding='utf-8') as f:
+                f.write(str(new_seq))
+
+            # Set current exec id for logging helper so all logs include exec_id and timestamp
+            set_current_exec_id(exec_id)
+            log(f"ID controlador da execução: {exec_id}")
+
+            # Definir diretórios e caminhos que serão usados em todo o processo
+            logs_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'log_piperros'))
+            prompts_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'prompts'))
+            log_path = os.path.join(logs_dir, f"{exec_id}_log.txt")
+            branch_files_path = os.path.join(logs_dir, f"{exec_id}_branch_files.txt")
+            os.makedirs(logs_dir, exist_ok=True)
+            os.makedirs(prompts_dir, exist_ok=True)
+
+            # 1. Use Timeline API to find the exact task that failed and fetch its log
+
+            try:
+                log("Buscando log da falha (Timeline API)...")
+                timeline_records = get_timeline_records(project_name, build_id)
+                
+                # Find the failed task (prefer Task-type records)
+                failed_record = find_failed_task(timeline_records)
+                
+                # If no Task-type failure found, look for any failed record
+                if not failed_record:
+                    for rec in timeline_records:
+                        if rec.get('result') == 'failed':
+                            failed_record = rec
+                            break
+
+                if failed_record:
+                    task_name = failed_record.get('name') or failed_record.get('displayName') or '<unknown>'
+                    log_info = failed_record.get('log') or {}
+                    log_id = log_info.get('id')
+                    log_url = log_info.get('url')
+
+                    task_log = ''
+                    # If timeline provides a direct URL to the log, use it
+                    if log_url:
+                        log("Buscando conteúdo do log da task via log.url...")
+                        task_log = get_log_content(log_url)
+                    # If only a log id is provided, call the logs API for that id
+                    elif log_id is not None:
+                        log(f"Buscando conteúdo do log da task via logs API (id={log_id})...")
+                        task_log = get_specific_log(project_name, build_id, log_id)
+                    else:
+                        # Fallback: fetch the list of build logs and try to match by task name
+                        log("Buscando lista de logs do build para localizar o log da task...")
+                        task_log = fetch_all_logs_content(project_name, build_id)
+
+
+                    error_log = task_log
+                    log(f"\n--- Failed Task: {task_name} ---")
+                    log(error_log[:1000] + "..." if len(error_log) > 1000 else error_log)
+                else:
+                    # No failed record in timeline; fallback to concatenating all logs
+                    log("No failed task found in timeline; falling back to entire build logs.")
+                    log("Buscando lista de logs do build (fallback)...")
+                    error_log = fetch_all_logs_content(project_name, build_id)
+                    log(error_log[:1000] + "..." if len(error_log) > 1000 else error_log)
+
+            except Exception as e:
+                log(f"Error fetching timeline or task log: {e}", level="ERROR")
+                error_log = f"Error fetching timeline or task log: {e}"
+
+            # Persistir o log completo em arquivo .txt nomeado pelo id da pipeline (build_id)
+            try:
+                # logs_dir já foi definido no início do processamento
+                file_path = os.path.join(logs_dir, f"{exec_id}_log.txt")
+                content_to_save = error_log or ''
+                content_to_save = content_to_save.replace('\r\n', '\n')
+                content_to_save = re.sub(r"\n{2,}", "\n", content_to_save)
+                with open(file_path, 'w', encoding='utf-8', newline='\n') as fh:
+                    fh.write(content_to_save)
+                log(f"Full log saved to {file_path}")
+                # Gerar resumo compacto limitado para LLM
+                try:
+                    summary_path = os.path.join(logs_dir, f"{exec_id}_summary.txt")
+                    summarize_log_file(str(file_path), summary_path, context_lines=3, max_chars=8000)
+                    log(f"Summary saved to {summary_path}")
+                    # Substituir o log.txt pelo conteúdo do summary.txt
+                    with open(summary_path, 'r', encoding='utf-8') as f:
+                        summary_content = f.read()
+                    with open(file_path, 'w', encoding='utf-8') as f:
+                        f.write(summary_content)
+                    log(f"Log resumido salvo em {file_path}")
+                    os.remove(summary_path)
+                    log(f"Arquivo summary removido: {summary_path}")
+                except Exception as e:
+                    log(f"Error generating log summary: {e}", level="ERROR")
+            except Exception as e:
+                log(f"Error saving full log to file: {e}", level="ERROR")
+
+            # 2a) opcional: gerar pacote (zip) com arquivos do commit + log para enviar ao LLM
+            try:
+                if repo_id and commit_id and build_id and project_name:
+                    log("Gerando pacote com arquivos do commit e log para LLM...")
+                    # Criar pasta out/<exec_id>/
+                    out_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'out', exec_id))
+                    os.makedirs(out_dir, exist_ok=True)
+                    zip_path = package_commit_files(repo_id=repo_id, commit_id=commit_id, build_id=str(build_id), project=project_name, build_number=build_number, out_base=out_dir)
+                    log(f"Package created: {zip_path}")
+                else:
+                    log("Dados insuficientes para gerar pacote (repo_id/commit_id/build_id/project_name).")
+            except Exception as e:
+                log(f"Error while packaging commit files: {e}", level="ERROR")
+
+            # 2. Commit info fetch is skipped because we already packaged the commit files and log
+            commit_code_changes = ""
+            if repo_id and commit_id:
+                log("Skipping commit changes API call (files already packaged into ZIP).")
+            
+            # Agora, buscar lista de arquivos da branch do commit e salvar em txt
+            try:
+                from .routes.azure_items import list_branch_files
+                
+                # branch_name already defined at start
+                log(f"\n[INFO] Processando informações da branch:")
+                log(f"  Branch: '{branch_name}'")
+                log(f"  Project: {project_name}")
+                log(f"  Repo ID: {repo_id}")
+                
+                # Passar commit_id como fallback caso a branch não seja encontrada
+                log(f"  Commit ID disponível: {commit_id[:8] if commit_id else 'N/A'}...")
+                files_list = list_branch_files(project_name, repo_id, branch_name, commit_id)
+                
+                log(f"[INFO] Total de arquivos obtidos: {len(files_list)}")
+                
+                files_txt_path = os.path.join(logs_dir, f"{exec_id}_branch_files.txt")
+                with open(files_txt_path, 'w', encoding='utf-8') as f:
+                    for file_path in files_list:
+                        f.write(file_path + '\n')
+                
+                if files_list:
+                    log(f"✅ Lista de {len(files_list)} arquivos da branch salva em {files_txt_path}")
+                else:
+                    log(f"⚠️  Nenhum arquivo retornado da branch '{branch_name}'")
+                    
+            except Exception as e:
+                log(f"❌ Erro ao buscar/salvar lista de arquivos da branch: {e}", level="ERROR")
+                import traceback
+                traceback.print_exc()
+
+            # Gerar prompt para LLM
+            try:
+                # logs_dir, prompts_dir, log_path e branch_files_path já foram definidos no início
+                template_path = os.path.join(prompts_dir, 'prompt_exemplo1.txt')
+                prompt_out_path = os.path.join(prompts_dir, f"{exec_id}_prompt_llm.txt")
+                
+                # Verificar se template existe
+                if not os.path.exists(template_path):
+                    raise FileNotFoundError(f"Template prompt_exemplo1.txt não encontrado em {template_path}")
+                
+                # Ler template
+                with open(template_path, 'r', encoding='utf-8') as f:
+                    template = f.read()
+                
+                # Ler log (usar conteúdo vazio se não existir)
+                log_content = ''
+                if os.path.exists(log_path):
+                    with open(log_path, 'r', encoding='utf-8') as f:
+                        log_content = f.read()
+                else:
+                    log(f"⚠️  Arquivo de log não encontrado: {log_path}", level="WARN")
+                    log_content = "Log não disponível"
+                
+                # Ler lista de arquivos (usar conteúdo vazio se não existir)
+                branch_files_content = ''
+                if os.path.exists(branch_files_path):
+                    with open(branch_files_path, 'r', encoding='utf-8') as f:
+                        branch_files_content = f.read()
+                else:
+                    log(f"⚠️  Arquivo de lista de branch não encontrado: {branch_files_path}", level="WARN")
+                    branch_files_content = "Lista de arquivos não disponível"
+                
+                # Montar prompt
+                prompt_content = template.replace('[COLE O TRECHO DO LOG AQUI]', log_content.strip())
+                prompt_content = prompt_content.replace('[COLE A LISTA DE ARQUIVOS AQUI]', branch_files_content.strip())
+                
+                # Salvar prompt
+                with open(prompt_out_path, 'w', encoding='utf-8') as f:
+                    f.write(prompt_content)
+                log(f"Prompt LLM gerado em {prompt_out_path}")
+            except Exception as e:
+                log(f"Erro ao gerar prompt LLM: {e}", level="ERROR")
+                import traceback
+                traceback.print_exc()
+
+            # 3. Enviar prompt para IA (ChatGPT ou Gemini)
+            try:
+                # prompt_out_path foi definido no bloco anterior
+                # Verificar se o prompt foi gerado com sucesso
+                if not os.path.exists(prompt_out_path):
+                    raise FileNotFoundError(f"Prompt não foi gerado. Arquivo esperado: {prompt_out_path}")
+                
+                ai_name = get_provider_name()
+                log(f"\n[Exec {exec_id}] Iniciando envio do prompt para {ai_name}...")
+                with open(prompt_out_path, 'r', encoding='utf-8') as f:
+                    prompt_content = f.read()
+                
+                # Enviar para a IA configurada
+                ai_result = send_prompt_to_ai(prompt_content, exec_id)
+                
+                # Salvar resposta em arquivo (em ai_response/)
+                response_file = save_ai_response(exec_id, ai_result, str(AI_RESPONSE_DIR))
+                
+                log("\n" + "="*80)
+                log(f"📊 RESPOSTA DO {ai_name.upper()}")
+                log("="*80)
+                
+                if ai_result['status'] == 'success':
+                    log(f"✅ Status: Sucesso")
+                    log(f"💾 Arquivo: {response_file}")
+                    
+                    # Mostrar informações de tokens se disponível
+                    tokens = ai_result.get('tokens_used', {})
+                    if tokens:
+                        log(f"\n📈 Uso de Tokens:")
+                        log(f"   • Entrada: {tokens.get('prompt_tokens', 0):,} tokens")
+                        log(f"   • Saída: {tokens.get('completion_tokens', 0):,} tokens")
+                        log(f"   • Total: {tokens.get('total_tokens', 0):,} tokens")
+                    
+                    # Mostrar a resposta completa
+                    response_text = ai_result['response']
+                    log(f"\n📝 Resposta Completa ({len(response_text)} caracteres):")
+                    log("-" * 80)
+                    log(response_text)
+                    log("-" * 80)
+                    
+                    # Verificar se o LLM solicitou análise de arquivos
+                    log("\n🔍 Verificando se LLM solicitou análise de arquivos...")
+                    if 'Arquivos Necessários: true' in response_text or 'Arquivos Necessários: "true"' in response_text:
+                        log("✅ LLM solicitou arquivos para análise detalhada")
+                        
+                        try:
+                            # Extrair lista de arquivos solicitados da resposta
+                            files_match = re.search(r'Lista de arquivos necessários:(.*?)(?:Motivo da solicitação:|$)', response_text, re.DOTALL | re.IGNORECASE)
+                            requested_files = []
+                            if files_match:
+                                files_text = files_match.group(1)
+                                # Extrair caminhos de arquivo (linhas que começam com -, *, ou contêm /)
+                                for line in files_text.split('\n'):
+                                    line = line.strip()
+                                    if line and (line.startswith('-') or line.startswith('*') or '/' in line):
+                                        # Limpar marcadores de lista e formatação markdown
+                                        file_path = line.lstrip('-*• ').strip()
+                                        # Remover crases, aspas e outros caracteres de formatação
+                                        file_path = file_path.strip('`"\'')
+                                        if file_path:
+                                            requested_files.append(file_path)
+                            
+                            log(f"📂 Arquivos solicitados: {len(requested_files)}")
+                            for f in requested_files:
+                                log(f"   - {f}")
+                            
+                            if requested_files:
+                                # Buscar conteúdo dos arquivos solicitados
+                                from .routes.azure_items import get_file_content_from_branch
+                                
+                                log("\n📥 Buscando conteúdo dos arquivos solicitados...")
+                                log(f"   Arquivos: {', '.join(requested_files)}")
+                                
+                                # Separar arquivos do commit e da branch
+                                commit_files_content = []
+                                branch_files_content = []
+                                
+                                for file_path in requested_files:
+                                    commit_content = None
+                                    branch_content = None
+                                    
+                                    # 1. Tentar ler do diretório local (arquivos do commit empacotados)
+                                    try:
+                                        commit_content = read_local_file(exec_id, commit_id, file_path)
+                                        if commit_content:
+                                            commit_files_content.append(f"=== Arquivo: {file_path} ===\n{commit_content}\n")
+                                            log(f"   ✅ {file_path} (commit local)")
+                                    except Exception as e:
+                                        log(f"   ⚠️  Erro ao ler local {file_path}: {e}")
+                                    
+                                    # 2. Buscar da branch via API (sempre buscar para comparação)
+                                    try:
+                                        branch_content = get_file_content_from_branch(project_name, repo_id, branch_name, file_path)
+                                        if branch_content:
+                                            branch_files_content.append(f"=== Arquivo: {file_path} ===\n{branch_content}\n")
+                                            log(f"   ✅ {file_path} (branch API)")
+                                        else:
+                                            log(f"   ⚠️  {file_path} não encontrado na branch via API")
+                                    except Exception as e:
+                                        log(f"   ❌ Erro ao buscar {file_path} da branch via API: {e}", level="ERROR")
+                                    
+                                    # 3. Log se arquivo não foi encontrado em nenhum lugar
+                                    if not commit_content and not branch_content:
+                                        log(f"   ❌ {file_path} NÃO ENCONTRADO em nenhuma fonte", level="ERROR")
+                                
+                                # Preparar prompt_exemplo2.txt com os arquivos
+                                log("\n📝 Preparando segundo prompt com arquivos...")
+                                
+                                # logs_dir, prompts_dir e log_path já estão definidos
+                                template2_path = os.path.join(prompts_dir, 'prompt_exemplo2.txt')
+                                prompt2_out_path = os.path.join(prompts_dir, f"{exec_id}_prompt_llm_step2.txt")
+                                
+                                # Verificar se template2 existe
+                                if not os.path.exists(template2_path):
+                                    raise FileNotFoundError(f"Template prompt_exemplo2.txt não encontrado em {template2_path}")
+                                
+                                with open(template2_path, 'r', encoding='utf-8') as f:
+                                    template2 = f.read()
+                                
+                                # Substituir placeholders - ler log com fallback
+                                log_content = ''
+                                if os.path.exists(log_path):
+                                    with open(log_path, 'r', encoding='utf-8') as f:
+                                        log_content = f.read()
+                                else:
+                                    log_content = "Log não disponível"
+                                
+                                prompt2_content = template2.replace('[COLE O TRECHO DO LOG AQUI]', log_content.strip())
+                                
+                                # Separar conteúdo dos arquivos do commit e da branch
+                                commit_content_str = '\n'.join(commit_files_content) if commit_files_content else '(Nenhum arquivo do commit disponível ou solicitado)'
+                                branch_content_str = '\n'.join(branch_files_content) if branch_files_content else '(Nenhum arquivo da branch disponível)'
+                                
+                                prompt2_content = prompt2_content.replace('[COLE O CONTEÚDO DOS ARQUIVOS DO COMMIT]', commit_content_str)
+                                prompt2_content = prompt2_content.replace('[COLE O CONTEÚDO DOS ARQUIVOS DA BRANCH]', branch_content_str)
+                                
+                                with open(prompt2_out_path, 'w', encoding='utf-8') as f:
+                                    f.write(prompt2_content)
+                                
+                                log(f"✅ Segundo prompt salvo em {prompt2_out_path}")
+                                
+                                # Enviar segundo prompt para IA
+                                log(f"\n🚀 Enviando segundo prompt para {ai_name}...")
+                                with open(prompt2_out_path, 'r', encoding='utf-8') as f:
+                                    prompt2_content_final = f.read()
+                                
+                                ai_result2 = send_prompt_to_ai(prompt2_content_final, f"{exec_id}_step2")
+                                response_file2 = save_ai_response(f"{exec_id}_step2", ai_result2, str(AI_RESPONSE_DIR))
+                                
+                                log("\n" + "="*80)
+                                log(f"📊 RESPOSTA DO {ai_name.upper()} - ANÁLISE DETALHADA")
+                                log("="*80)
+                                
+                                if ai_result2['status'] == 'success':
+                                    log(f"✅ Status: Sucesso")
+                                    log(f"💾 Arquivo: {response_file2}")
+                                    
+                                    tokens2 = ai_result2.get('tokens_used', {})
+                                    if tokens2:
+                                        log(f"\n📈 Uso de Tokens (Step 2):")
+                                        log(f"   • Entrada: {tokens2.get('prompt_tokens', 0):,} tokens")
+                                        log(f"   • Saída: {tokens2.get('completion_tokens', 0):,} tokens")
+                                        log(f"   • Total: {tokens2.get('total_tokens', 0):,} tokens")
+                                    
+                                    response_text2 = ai_result2['response']
+                                    log(f"\n📝 Análise Detalhada ({len(response_text2)} caracteres):")
+                                    log("-" * 80)
+                                    log(response_text2)
+                                    log("-" * 80)
+                                else:
+                                    log(f"❌ Status: Erro", level="ERROR")
+                                    log(f"💾 Arquivo de erro: {response_file2}", level="ERROR")
+                                    log(f"\n🔴 Erro: {ai_result2['error']}", level="ERROR")
+                                
+                                log("="*80 + "\n")
+                            else:
+                                log("⚠️  Nenhum arquivo específico foi extraído da resposta do LLM")
+                        
+                        except Exception as e:
+                            log(f"❌ Erro ao processar segunda análise: {e}", level="ERROR")
+                            import traceback
+                            traceback.print_exc()
+                    else:
+                        log("ℹ️  LLM não solicitou arquivos adicionais - análise completa")
+                    
+                else:
+                    log(f"❌ Status: Erro", level="ERROR")
+                    log(f"💾 Arquivo de erro: {response_file}", level="ERROR")
+                    log(f"\n🔴 Erro: {ai_result['error']}", level="ERROR")
+                
+                log("="*80 + "\n")
+                
+            except Exception as e:
+                log(f"\n❌ ERRO CRÍTICO ao enviar prompt para IA: {e}", level="ERROR")
+                import traceback
+                traceback.print_exc()
+            
+            # Sempre retornar resposta ao Azure DevOps, mesmo com erros
+            return jsonify({'status': 'success', 'message': 'Webhook received and processed'}), 200
+        else:
+            return jsonify({'status': 'ignored', 'message': 'Event was not a failed build completion'}), 200
+            
+    return jsonify({'status': 'error', 'message': 'Unsupported method'}), 405
+
+if __name__ == '__main__':
+    app.run(debug=True, port=5000)

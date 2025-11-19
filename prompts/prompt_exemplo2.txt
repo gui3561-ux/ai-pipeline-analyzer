@@ -1,0 +1,60 @@
+# Prompt para Análise de Arquivos do Projeto
+
+Você é um modelo de linguagem especializado em análise de código e diagnóstico de erros em projetos de software.
+
+## Contexto
+Anteriormente, você analisou um log de erro de uma pipeline CI/CD que falhou e solicitou a análise de arquivos específicos do projeto para fornecer um diagnóstico mais preciso.
+
+## Tarefa
+Com base no **log de erro original** e nos **arquivos do projeto fornecidos abaixo**, realize uma análise detalhada e forneça:
+
+1. **Diagnóstico completo da causa raiz do erro**.
+2. **Solução detalhada e passo a passo** para corrigir o problema.
+3. **Sugestões de melhorias** ou boas práticas, se aplicável.
+
+## Instruções
+- Analise cuidadosamente o log de erro e os arquivos fornecidos.
+- Identifique a causa raiz do problema com base no código dos arquivos.
+- Forneça uma solução clara, detalhada e acionável.
+- Se possível, sugira trechos de código corrigidos ou modificações específicas.
+- Seja objetivo, técnico e preciso na sua resposta.
+
+## Formato de Resposta
+- **Diagnóstico:**
+  - Descrição detalhada da causa raiz do erro
+  - Relação entre o log e o código dos arquivos
+  
+- **Solução:**
+  - Passos para corrigir o problema
+  - Trechos de código modificados (se aplicável)
+  - Comandos ou configurações necessárias
+  
+- **Recomendações (opcional):**
+  - Sugestões de melhorias
+  - Boas práticas recomendadas
+
+---
+
+## Dados para análise
+
+### Log de erro original:
+```
+[COLE O TRECHO DO LOG AQUI]
+```
+
+### Arquivos do projeto solicitados:
+
+Estes são os arquivos que estavam presentes no commit que falhou. Analise o conteúdo destes arquivos em conjunto com o log de erro para identificar a causa raiz do problema.
+
+[COLE O CONTEÚDO DOS ARQUIVOS DO COMMIT]
+
+---
+
+**Observação:**
+- Os arquivos devem ser fornecidos no formato:
+  ```
+  === Arquivo: caminho/do/arquivo ===
+  [conteúdo do arquivo]
+  
+  ```
+- Forneça uma análise completa e uma solução acionável.
