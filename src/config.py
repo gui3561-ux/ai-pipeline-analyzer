@@ -91,7 +91,7 @@ OPENAI_TIMEOUT = 60
 # GCP_PROJECT_ID: ID do projeto GCP onde o Vertex AI est� habilitado
 #   Exemplo: prj-qa-datalake-prd
 #   IMPORTANTE: Defina no arquivo .env
-GCP_PROJECT_ID = os.getenv("GCP_PROJECT_ID", "prj-qa-datalake-prd")
+GCP_PROJECT_ID = os.getenv("GCP_PROJECT_ID", "seu-projeto-gcp")
 
 # GCP_LOCATION: Regi�o GCP onde o Vertex AI est� dispon�vel
 #   Op��es: us-central1, us-east1, europe-west1, asia-southeast1
@@ -244,4 +244,5 @@ PROMPT_TEMPLATE_PATH = PROMPTS_DIR / "prompt_exemplo1.txt"
 #   Cada execu��o recebe um ID �nico: {sequencial}_{timestamp}
 #   Exemplo: 1_1763159201, 2_1763159215, etc.
 CONTROL_FILE_PATH = PROJECT_ROOT / "src" / "id_control.txt"
+
 
